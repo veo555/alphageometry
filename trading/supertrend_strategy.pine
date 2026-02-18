@@ -1,0 +1,174 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Jules (AI)
+
+//@version=5
+strategy("SuperTrend Advanced Strategy", overlay=true, initial_capital=10000, default_qty_type=strategy.cash, default_qty_value=10000, currency=currency.USD, commission_type=strategy.commission.percent, commission_value=0.1)
+
+// =============================================================================
+// INPUTS & SETTINGS
+// =============================================================================
+
+// --- Date Range Inputs ---
+grp_Date = "Backtest Window"
+startDate = input.time(timestamp("2023-01-01 00:00"), "Start Date", group=grp_Date)
+endDate   = input.time(timestamp("2025-12-31 23:59"), "End Date", group=grp_Date)
+
+// --- Strategy Inputs ---
+grp_Strat = "Strategy Settings (SuperTrend)"
+st_atrPeriod = input.int(10, "ATR Length", minval=1, group=grp_Strat)
+st_factor    = input.float(3.0, "Factor", step=0.1, group=grp_Strat)
+
+// --- Risk Management Inputs ---
+grp_Risk = "Risk Management"
+useAdvancedRisk = input.bool(false, "Enable Advanced Risk Management?", group=grp_Risk, tooltip="ON: Uses Volatility-Based Position Sizing & Max Drawdown Limit.\nOFF: Uses Fixed Lot Size.")
+
+// Advanced Risk Settings
+riskPerTrade = input.float(1.0, "Risk % Per Trade", minval=0.1, maxval=100.0, step=0.1, group=grp_Risk, tooltip="Percentage of Equity to risk per trade (only if Advanced Risk is ON).")
+maxDrawdown  = input.float(20.0, "Max Drawdown Hard Stop (%)", minval=1.0, maxval=100.0, step=0.5, group=grp_Risk, tooltip="Stop trading if equity drawdown exceeds this %.")
+
+// Basic Risk Settings
+fixedLotSize = input.float(1.0, "Fixed Lot Size (Contracts)", minval=0.01, group=grp_Risk, tooltip="Fixed number of contracts/shares per trade (only if Advanced Risk is OFF).")
+
+// --- Trailing Stop Inputs ---
+grp_Exit = "Exit Settings"
+useTrailingStop = input.bool(true, "Use Trailing Stop?", group=grp_Exit)
+ts_atrPeriod    = input.int(14, "Trailing Stop ATR Length", minval=1, group=grp_Exit)
+ts_multiplier   = input.float(2.0, "Trailing Stop ATR Multiplier", step=0.1, group=grp_Exit)
+
+
+// =============================================================================
+// INDICATOR CALCULATIONS
+// =============================================================================
+
+// SuperTrend Calculation
+[superTrend, direction] = ta.supertrend(st_atrPeriod, st_factor)
+
+// ATR for Trailing Stop / Position Sizing
+atrValue = ta.atr(ts_atrPeriod)
+
+// =============================================================================
+// RISK MANAGEMENT LOGIC
+// =============================================================================
+
+// Track Max Equity for Drawdown Calculation
+var float maxEquity = 0.0
+maxEquity := math.max(maxEquity, strategy.equity)
+currentDrawdownPct = (maxEquity - strategy.equity) / maxEquity * 100
+
+// Determine if Trading is Allowed
+isWithinDateRange = time >= startDate and time <= endDate
+isDrawdownSafe    = useAdvancedRisk ? (currentDrawdownPct < maxDrawdown) : true
+canTrade          = isWithinDateRange and isDrawdownSafe
+
+// Position Sizing Function
+calcPositionSize(entryPrice, stopLossDist) =>
+    float qty = 0.0
+    if useAdvancedRisk
+        // Risk Amount = Equity * Risk%
+        riskAmount = strategy.equity * (riskPerTrade / 100)
+        // Quantity = Risk Amount / Stop Distance
+        if stopLossDist > 0
+            qty := riskAmount / stopLossDist
+    else
+        // Fixed Lot Size
+        qty := fixedLotSize
+    qty
+
+// =============================================================================
+// STRATEGY LOGIC
+// =============================================================================
+
+// Entry Signals
+// SuperTrend Direction: -1 is Up (Green), 1 is Down (Red)
+longCondition  = ta.change(direction) < 0
+shortCondition = ta.change(direction) > 0
+
+// Trailing Stop Variables
+var float trailingStopPrice = na
+
+// Update Trailing Stop Price for EXISTING positions
+// We do this BEFORE entry logic to set the stop for the current bar
+if strategy.position_size > 0
+    // Long Position
+    stopDist = atrValue * ts_multiplier
+    newStop  = close - stopDist // Calculate based on current close
+    // Ratchet: Only move up
+    trailingStopPrice := na(trailingStopPrice) ? newStop : math.max(trailingStopPrice, newStop)
+
+else if strategy.position_size < 0
+    // Short Position
+    stopDist = atrValue * ts_multiplier
+    newStop  = close + stopDist
+    // Ratchet: Only move down
+    trailingStopPrice := na(trailingStopPrice) ? newStop : math.min(trailingStopPrice, newStop)
+
+else
+    // Flat
+    trailingStopPrice := na
+
+// Entry Execution
+if canTrade
+    if longCondition
+        // Calculate Initial Stop Distance
+        slDist = atrValue * ts_multiplier
+        qty = calcPositionSize(close, slDist)
+
+        // Enter Long
+        strategy.entry("Long", strategy.long, qty=qty, comment="L | ST Flip")
+
+        // Initialize Trailing Stop for this new trade
+        // Note: strategy.entry executes on next open. The Stop Price is set relative to THIS bar's close.
+        trailingStopPrice := close - slDist
+
+    if shortCondition
+        // Calculate Initial Stop Distance
+        slDist = atrValue * ts_multiplier
+        qty = calcPositionSize(close, slDist)
+
+        // Enter Short
+        strategy.entry("Short", strategy.short, qty=qty, comment="S | ST Flip")
+
+        // Initialize Trailing Stop
+        trailingStopPrice := close + slDist
+
+// Exit Execution (Trailing Stop)
+if useTrailingStop and strategy.position_size != 0
+    // We use strategy.exit which allows intra-bar exits if price hits the stop level
+    // This is more precise than strategy.close logic
+    if strategy.position_size > 0
+        strategy.exit("Exit Long", "Long", stop=trailingStopPrice, comment="Exit L | Trailing SL")
+
+    if strategy.position_size < 0
+        strategy.exit("Exit Short", "Short", stop=trailingStopPrice, comment="Exit S | Trailing SL")
+
+
+// =============================================================================
+// VISUALIZATION
+// =============================================================================
+
+// Plot SuperTrend
+bodyMiddle = plot((open + close) / 2, display=display.none)
+upTrend = plot(direction < 0 ? superTrend : na, "Up Trend", color = color.green, style=plot.style_linebr)
+downTrend = plot(direction < 0? na : superTrend, "Down Trend", color = color.red, style=plot.style_linebr)
+
+fill(bodyMiddle, upTrend, color.new(color.green, 90), fillgaps=false)
+fill(bodyMiddle, downTrend, color.new(color.red, 90), fillgaps=false)
+
+// Plot Trailing Stop
+plot(strategy.position_size != 0 and useTrailingStop ? trailingStopPrice : na, "Trailing Stop", color=color.orange, style=plot.style_cross, linewidth=1)
+
+// Plot Entry Signals
+plotshape(longCondition and canTrade, title="Buy Signal", location=location.belowbar, color=color.green, style=shape.labelup, text="BUY", textcolor=color.white)
+plotshape(shortCondition and canTrade, title="Sell Signal", location=location.abovebar, color=color.red, style=shape.labeldown, text="SELL", textcolor=color.white)
+
+// Debug/Info Table
+var table infoTable = table.new(position.bottom_right, 2, 3, border_width=1)
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Max Drawdown Limit", bgcolor=color.gray, text_color=color.white)
+    table.cell(infoTable, 1, 0, str.tostring(maxDrawdown) + "%", bgcolor=color.black, text_color=color.white)
+
+    table.cell(infoTable, 0, 1, "Current Drawdown", bgcolor=color.gray, text_color=color.white)
+    table.cell(infoTable, 1, 1, str.tostring(currentDrawdownPct, "#.##") + "%", bgcolor=currentDrawdownPct > maxDrawdown ? color.red : color.green, text_color=color.white)
+
+    table.cell(infoTable, 0, 2, "Position Size", bgcolor=color.gray, text_color=color.white)
+    table.cell(infoTable, 1, 2, str.tostring(math.abs(strategy.position_size)), bgcolor=color.black, text_color=color.white)
